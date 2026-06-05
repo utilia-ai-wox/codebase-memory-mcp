@@ -1312,6 +1312,70 @@ static void detect_url_in_args(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source,
     }
 }
 
+/* Recover an HTTP request path from a Rust `format!` URL argument.
+ *
+ * Niche cross-stack matcher (ano/local-patches): Rust HTTP clients such as
+ * `reqwest` build request URLs with `format!("{}/api/x", self.base_url)`, where
+ * the receiver (`reqwest::Client`, a struct field) belongs to an unindexed
+ * crate. Library-identity classification (service_patterns) therefore can't tag
+ * the call as HTTP, and the URL is a macro_invocation rather than a string
+ * literal, so detect_url_in_args() skips it (its first char is 'f', not '/').
+ * The call ends up dropped or mis-tagged as a route registration → no
+ * HTTP_CALLS edge → the cross-repo matcher (pass_cross_repo.c) finds nothing to
+ * pair against the SvelteKit server Routes.
+ *
+ * We recover the path syntactically. Only URL-shaped format templates are
+ * accepted — `{}/...` (host placeholder + path), a bare `/...` literal, or a
+ * full `http(s)://host/...` — so non-URL `format!` calls (e.g. a cache key
+ * `format!("key/{}", id)`) are not mistaken for HTTP requests. The query string
+ * is stripped. Interpolation placeholders inside the path (`{}` for path
+ * params) are kept verbatim; those parameterised routes won't exact-match a
+ * named SvelteKit segment (`:id`), but static routes do, which is the bulk of
+ * the contract. Writes the cleaned path into `out`, returns it, or NULL. */
+static const char *extract_format_url(const CBMCall *call, char *out, size_t outsz) {
+    for (int ai = 0; ai < call->arg_count; ai++) {
+        const char *e = call->args[ai].expr;
+        if (!e || strncmp(e, "format", CBM_SZ_6) != 0) {
+            continue;
+        }
+        const char *q = strchr(e, '"');
+        if (!q) {
+            continue;
+        }
+        const char *qend = strchr(q + SKIP_ONE, '"');
+        if (!qend) {
+            continue;
+        }
+        const char *lit = q + SKIP_ONE;
+        const char *path = NULL;
+        if (lit[0] == '/') {
+            path = lit; /* "/api/x" */
+        } else if (lit[0] == '{' && lit[SKIP_ONE] == '}' && lit[PAIR_LEN] == '/') {
+            path = lit + PAIR_LEN; /* "{}/api/x" → "/api/x" */
+        } else if (strncmp(lit, "http", CBM_SZ_4) == 0) {
+            const char *scheme = strstr(lit, "://");
+            if (scheme && scheme < qend) {
+                const char *s = strchr(scheme + CBM_SZ_3, '/');
+                if (s && s < qend) {
+                    path = s;
+                }
+            }
+        }
+        if (!path || path >= qend) {
+            continue;
+        }
+        size_t n = 0;
+        for (const char *p = path; p < qend && *p != '?' && n + SKIP_ONE < outsz; p++) {
+            out[n++] = *p;
+        }
+        out[n] = '\0';
+        if (n >= PAIR_LEN) { /* at least "/x" */
+            return out;
+        }
+    }
+    return NULL;
+}
+
 /* Extract gRPC service and method from a callee name.
  * Handles patterns like: pb.NewFooServiceClient(conn).GetBar → Foo/GetBar
  * Also: FooServiceGrpc.newBlockingStub(ch).getBar → FooService/getBar */
@@ -1493,6 +1557,26 @@ static void emit_service_edge(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source,
                               const char **imp_keys, const char **imp_vals, int imp_count) {
     cbm_svc_kind_t svc = cbm_service_pattern_match(res->qualified_name);
     const char *arg = call->first_string_arg;
+
+    /* Outbound HTTP client call whose receiver type didn't resolve to a known
+     * client library QN (ano/local-patches): Rust `reqwest` builds requests as
+     * `self.client.post(format!("{}/api/x", base))` — the `client` field's type
+     * (reqwest::Client) lives in an unindexed crate, so library-identity
+     * classification yields CBM_SVC_NONE. The verb suffix (.get/.post/...) also
+     * matches a route-registration suffix, so without this the call gets
+     * mis-upgraded to ROUTE_REG below and produces no HTTP_CALLS edge.
+     *
+     * Must run BEFORE the route-registration upgrade. Route registrations use
+     * string-literal paths (app.post("/x", handler)); reqwest uses a format!
+     * macro, so extract_format_url() only fires on the latter — no overlap. */
+    if (svc == CBM_SVC_NONE && cbm_service_pattern_http_method(call->callee_name) != NULL) {
+        char url_buf[CBM_SZ_256];
+        const char *http_url = extract_format_url(call, url_buf, sizeof(url_buf));
+        if (http_url) {
+            emit_http_async_service_edge(gbuf, source, call, res, CBM_SVC_HTTP, http_url);
+            return;
+        }
+    }
 
     /* Also detect route registration by callee name suffix alone (handles unresolved
      * local variables like app.include_router where QN resolution fails). */
@@ -1733,7 +1817,14 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
                                   memory_order_relaxed);
 
         if (!res.qualified_name || res.qualified_name[0] == '\0') {
-            if (cbm_service_pattern_route_method(call->callee_name) != NULL) {
+            /* Reach emit_service_edge for unresolved calls that look like a route
+             * registration (.GET/.Route/.include_router) OR an outbound HTTP
+             * client call (.get/.post/... — e.g. Rust reqwest, ano/local-patches).
+             * The HTTP-verb suffixes (.get/.post/.put/.patch/.delete) overlap both
+             * sets; .head/.options are HTTP-only, so the second clause widens the
+             * gate to cover them too. emit_service_edge disambiguates by args. */
+            if (cbm_service_pattern_route_method(call->callee_name) != NULL ||
+                cbm_service_pattern_http_method(call->callee_name) != NULL) {
                 cbm_resolution_t fake_res = {.qualified_name = call->callee_name,
                                              .confidence = PP_HALF_CONF,
                                              .strategy = "callee_suffix"};

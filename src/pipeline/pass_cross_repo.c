@@ -207,6 +207,92 @@ static int64_t find_route_handler(cbm_store_t *target_store, const char *route_q
     return handler_id;
 }
 
+/* Segment-aware route matching for parameterised consumer paths.
+ *
+ * Rust HTTP clients build URLs as format!("{}/api/x/{}", base, id); the trailing
+ * interpolations surface as literal `{}` segments in the extracted url_path (see
+ * extract_format_url in pass_parallel.c). Those can't exact-match a named
+ * SvelteKit segment (:id), so this compares paths segment-by-segment: a `{}`
+ * placeholder pairs with a server `:param` / `*rest` segment, static segments
+ * must be identical, and the segment counts must be equal. */
+static bool cr_segments_match(const char *app_path, const char *srv_path) {
+    while (*app_path == '/' && *srv_path == '/') {
+        app_path++;
+        srv_path++;
+        const char *a0 = app_path;
+        while (*app_path && *app_path != '/') {
+            app_path++;
+        }
+        const char *s0 = srv_path;
+        while (*srv_path && *srv_path != '/') {
+            srv_path++;
+        }
+        size_t alen = (size_t)(app_path - a0);
+        size_t slen = (size_t)(srv_path - s0);
+        bool app_param = (alen == PAIR_LEN && a0[0] == '{' && a0[1] == '}');
+        bool srv_param = (slen >= SKIP_ONE && (s0[0] == ':' || s0[0] == '*'));
+        if (app_param && srv_param) {
+            continue; /* {} ↔ :param / *rest */
+        }
+        if (!app_param && !srv_param) {
+            if (alen != slen || strncmp(a0, s0, alen) != 0) {
+                return false; /* static segments must be identical */
+            }
+            continue;
+        }
+        return false; /* {} vs static, or static vs :param → not the same route */
+    }
+    return *app_path == '\0' && *srv_path == '\0'; /* equal segment count */
+}
+
+/* Find a handler for a parameterised consumer path by scanning the target
+ * project's Route nodes of the same method and segment-matching. On a match,
+ * writes the matched server Route QN into matched_qn and returns the handler id
+ * (0 if none). First match wins; ano routes don't collide under method+segments. */
+static int64_t find_route_handler_segmented(cbm_store_t *tgt_store, const char *method,
+                                            const char *url_path, char *handler_name,
+                                            size_t name_sz, char *handler_file, size_t file_sz,
+                                            char *matched_qn, size_t qn_sz) {
+    handler_name[0] = '\0';
+    handler_file[0] = '\0';
+    matched_qn[0] = '\0';
+    struct sqlite3 *db = cbm_store_get_db(tgt_store);
+    if (!db) {
+        return 0;
+    }
+    const char *m = method[0] ? method : "ANY";
+    char like[CR_QN_BUF];
+    snprintf(like, sizeof(like), "__route__%s__/%%", m);
+    size_t prefix_len = strlen("__route__") + strlen(m) + strlen("__");
+
+    sqlite3_stmt *s = NULL;
+    if (sqlite3_prepare_v2(db,
+                           "SELECT qualified_name FROM nodes "
+                           "WHERE label = 'Route' AND qualified_name LIKE ?1",
+                           CBM_NOT_FOUND, &s, NULL) != SQLITE_OK) {
+        return 0;
+    }
+    sqlite3_bind_text(s, SKIP_ONE, like, CBM_NOT_FOUND, SQLITE_STATIC);
+    char found[CR_QN_BUF];
+    found[0] = '\0';
+    while (sqlite3_step(s) == SQLITE_ROW) {
+        const char *qn = (const char *)sqlite3_column_text(s, 0);
+        if (!qn || strlen(qn) <= prefix_len) {
+            continue;
+        }
+        if (cr_segments_match(url_path, qn + prefix_len)) {
+            snprintf(found, sizeof(found), "%s", qn);
+            break;
+        }
+    }
+    sqlite3_finalize(s);
+    if (!found[0]) {
+        return 0;
+    }
+    snprintf(matched_qn, qn_sz, "%s", found);
+    return find_route_handler(tgt_store, found, handler_name, name_sz, handler_file, file_sz);
+}
+
 /* Emit CROSS_* edge for a route match: forward into source, reverse into target. */
 static void emit_cross_route_bidirectional(cbm_store_t *src_store, const char *src_project,
                                            struct sqlite3 *src_db, int64_t caller_id,
@@ -298,6 +384,18 @@ static int match_http_routes(cbm_store_t *src_store, const char *src_project,
             snprintf(route_qn, sizeof(route_qn), "__route__ANY__%s", url_path);
             handler_id = find_route_handler(tgt_store, route_qn, handler_name, sizeof(handler_name),
                                             handler_file, sizeof(handler_file));
+        }
+        if (handler_id == 0 && strstr(url_path, "{}")) {
+            /* Parameterised consumer path (Rust `{}` placeholder from format!):
+             * no exact QN match is possible against a named SvelteKit segment
+             * (:id). Fall back to segment-aware matching, gated on the `{}`
+             * marker so static routes and every other project keep the fast
+             * exact-lookup path untouched. find_route_handler_segmented writes
+             * the matched server QN back into route_qn for the reverse edge. */
+            handler_id = find_route_handler_segmented(tgt_store, method, url_path, handler_name,
+                                                      sizeof(handler_name), handler_file,
+                                                      sizeof(handler_file), route_qn,
+                                                      sizeof(route_qn));
         }
         if (handler_id == 0) {
             continue;
